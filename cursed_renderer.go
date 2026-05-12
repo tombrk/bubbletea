@@ -293,15 +293,21 @@ func (s *cursedRenderer) flush(closing bool) error {
 	s.starting = false
 
 	if frameArea != s.cellbuf.Bounds() {
-		s.scr.Erase() // Force a full redraw to avoid artifacts.
+		// In inline mode, the buffer height tracks View() content height, which
+		// changes constantly while streaming. A full Erase() on every height
+		// change causes a visible reprint+scroll jump every frame. Only force a
+		// full redraw when the width changed (real terminal resize) or in alt
+		// screen mode. Height-only changes are handled by ultraviolet's diff
+		// (grow: append-below; shrink: partialClear).
+		widthChanged := frameArea.Dx() != s.cellbuf.Bounds().Dx()
+		if view.AltScreen || widthChanged {
+			s.scr.Erase() // Force a full redraw to avoid artifacts.
+		}
 
 		// We need to reset the touched lines buffer to match the new height.
 		s.cellbuf.Touched = nil
 
-		// Resize the screen buffer to match the frame area. This is necessary
-		// to ensure that the screen buffer is the same size as the frame area
-		// and to avoid rendering issues when the frame area is smaller than
-		// the screen buffer.
+		// Resize the screen buffer to match the frame area.
 		s.cellbuf.Resize(frameArea.Dx(), frameArea.Dy())
 	}
 
@@ -310,9 +316,44 @@ func (s *cursedRenderer) flush(closing bool) error {
 	s.cellbuf.Clear()
 	content.Draw(s.cellbuf, s.cellbuf.Bounds())
 
-	// If the frame height is greater than the screen height, we drop the
-	// lines from the top of the buffer.
-	if frameHeight := frameArea.Dy(); frameHeight > s.height {
+	// Tall-buffer (pi-mono style) mode in inline mode: keep the entire View()
+	// in the buffer rather than top-truncating to terminal height. The terminal
+	// scrolls overflow into native scrollback naturally as content grows.
+	//
+	// If a line above the visible viewport changed, ultraviolet's relative
+	// CUU would walk past the top of the screen and desync state. Detect that
+	// case and force a full redraw, clearing terminal+scrollback first so the
+	// re-emit doesn't pile duplicate frames into scrollback.
+	if !view.AltScreen {
+		contentH := frameArea.Dy()
+		if contentH > s.height && s.lastView != nil {
+			firstDiff := -1
+			a, b := s.lastView.Content, view.Content
+			for line := 0; len(a) > 0 || len(b) > 0; line++ {
+				var la, lb string
+				if i := strings.IndexByte(a, '\n'); i < 0 {
+					la, a = a, ""
+				} else {
+					la, a = a[:i], a[i+1:]
+				}
+				if j := strings.IndexByte(b, '\n'); j < 0 {
+					lb, b = b, ""
+				} else {
+					lb, b = b[:j], b[j+1:]
+				}
+				if la != lb {
+					firstDiff = line
+					break
+				}
+			}
+			if firstDiff >= 0 && firstDiff < contentH-s.height {
+				_, _ = s.scr.WriteString("\x1b[2J\x1b[3J\x1b[H")
+				s.scr.SetPosition(0, 0)
+				s.scr.Erase()
+			}
+		}
+	} else if frameHeight := frameArea.Dy(); frameHeight > s.height {
+		// Alt screen: keep prior behavior (clamp to terminal height).
 		s.cellbuf.Lines = s.cellbuf.Lines[frameHeight-s.height:]
 	}
 
